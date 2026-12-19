@@ -210,7 +210,7 @@ class Wrapper {
    */
   constructor (func, name, serialize, references, storage, transformer, ttl, onDedupe, onError, onHit, onMiss, stale) {
     this.dedupes = new Map()
-    this.staleDedupes = new Set()
+    this.staleDedupes = new Map()
     this.func = func
     this.name = name
     this.serialize = serialize
@@ -261,7 +261,7 @@ class Wrapper {
   /**
    * wrap the original func to sync storage
    */
-  async wrapFunction (args, key) {
+  async wrapFunction (args, key, query) {
     const storageKey = this.getStorageKey(key)
     if (this.ttl > 0 || typeof this.ttl === 'function') {
       const data = await this.get(storageKey)
@@ -271,10 +271,10 @@ class Wrapper {
         const stale = typeof this.stale === 'function' ? this.stale(data) : this.stale
         if (stale > 0) {
           const remainingTTL = await this.storage.getTTL(storageKey)
-          if (remainingTTL <= stale && !this.staleDedupes.has(key)) {
-            this.staleDedupes.add(key)
-            this._wrapFunction(storageKey, args, key).catch(noop).finally(() => {
-              this.staleDedupes.delete(key)
+          if (remainingTTL <= stale && this.dedupes.get(key) === query && !this.staleDedupes.has(key)) {
+            this.staleDedupes.set(key, query)
+            this._wrapFunction(storageKey, args, key, query, this.staleDedupes).catch(noop).finally(() => {
+              if (this.staleDedupes.get(key) === query) this.staleDedupes.delete(key)
             })
           }
         }
@@ -284,10 +284,10 @@ class Wrapper {
       }
     }
 
-    return this._wrapFunction(storageKey, args, key)
+    return this._wrapFunction(storageKey, args, key, query, this.dedupes)
   }
 
-  async _wrapFunction (storageKey, args, key) {
+  async _wrapFunction (storageKey, args, key, query, pending) {
     const result = await this.func(args, key)
     const stale = typeof this.stale === 'function' ? this.stale(result) : this.stale
     let ttl = typeof this.ttl === 'function' ? this.ttl(result) : this.ttl
@@ -299,6 +299,9 @@ class Wrapper {
     if (ttl < 1) {
       return result
     }
+
+    // clear() can detach this request while its result or references are pending.
+    if (pending.get(key) !== query) return result
 
     if (!this.references) {
       await this.set(storageKey, result, ttl)
@@ -312,6 +315,7 @@ class Wrapper {
       if (this.transformer) {
         value = this.transformer.serialize(result)
       }
+      if (pending.get(key) !== query) return result
       // TODO validate references?
       await this.storage.set(storageKey, value, ttl, references)
     } catch (err) {
@@ -322,17 +326,17 @@ class Wrapper {
   }
 
   buildPromise (query, args, key) {
-    query.promise = this.wrapFunction(args, key)
+    query.promise = this.wrapFunction(args, key, query)
 
     // we fork the promise chain on purpose
     query.promise
       .then(result => {
-        // clear the dedupe once done
-        this.dedupes.delete(key)
+        if (this.dedupes.get(key) === query) this.dedupes.delete(key)
         return result
       })
       .catch(err => {
         this.onError(err)
+        if (this.dedupes.get(key) !== query) return
         this.dedupes.delete(key)
         // TODO option to remove key from storage on error?
         // we may want to relay on cache if the original function got error
@@ -351,9 +355,9 @@ class Wrapper {
       await this.storage.remove(this.getStorageKey(key))
       return
     }
-    await this.storage.clear(this.getStorageName())
     this.dedupes.clear()
     this.staleDedupes.clear()
+    await this.storage.clear(this.getStorageName())
   }
 
   async get (key) {

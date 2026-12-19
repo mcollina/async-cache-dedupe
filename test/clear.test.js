@@ -1,5 +1,6 @@
 'use strict'
 
+const assert = require('node:assert/strict')
 const { describe, test } = require('node:test')
 const { tspl } = require('@matteo.collina/tspl')
 const { Cache } = require('../src/cache')
@@ -119,6 +120,85 @@ test('clears only one method with one value', async (t) => {
   ])
 })
 
+test('a cleared request cannot remove the replacement from deduplication', async () => {
+  const cache = new Cache({ storage: createStorage() })
+  const pending = []
+  cache.define('load', () => new Promise(resolve => { pending.push(resolve) }))
+
+  const first = cache.load('key')
+  await cache.clear('load', 'key')
+  const second = cache.load('key')
+  pending[0]('old')
+  assert.equal(await first, 'old')
+  assert.equal(cache.load('key'), second)
+  pending[1]('new')
+  assert.equal(await second, 'new')
+})
+
+test('clear detaches requests before yielding to a queued completion', async () => {
+  const cache = new Cache({ storage: createStorage(), ttl: 60 })
+  let finish
+  cache.define('load', () => {
+    if (finish) return 'new'
+    return new Promise(resolve => { finish = resolve })
+  })
+
+  const first = cache.load('key')
+  await new Promise(resolve => setImmediate(resolve))
+  finish('old')
+  await cache.clear()
+  assert.equal(await first, 'old')
+  assert.equal(await cache.load('key'), 'new')
+})
+
+for (const fail of [false, true]) {
+  test(`a cleared request settling with ${fail ? 'an error' : 'a value'} cannot change a newer result`, async () => {
+    const cache = new Cache({ storage: createStorage(), ttl: 60 })
+    let calls = 0
+    let finish
+    cache.define('load', () => {
+      if (++calls > 1) return 'new'
+      return new Promise((resolve, reject) => {
+        finish = () => fail ? reject(new Error('obsolete')) : resolve('old')
+      })
+    })
+
+    const first = cache.load('key')
+    await new Promise(resolve => setImmediate(resolve))
+    await cache.clear('load')
+    assert.equal(await cache.load('key'), 'new')
+    finish()
+    if (fail) await assert.rejects(first, /obsolete/)
+    else assert.equal(await first, 'old')
+    assert.equal(await cache.load('key'), 'new')
+    assert.equal(calls, 2)
+  })
+}
+
+test('a cleared refresh cannot overwrite a newer value or detach the next refresh', async () => {
+  const storage = createStorage()
+  storage.getTTL = () => 1
+  const cache = new Cache({ storage, ttl: 60, stale: 10 })
+  const pending = []
+  let calls = 0
+  cache.define('load', () => {
+    if (++calls % 2) return calls
+    return new Promise(resolve => { pending.push(resolve) })
+  })
+
+  assert.equal(await cache.load('key'), 1)
+  assert.equal(await cache.load('key'), 1)
+  await cache.clear('load', 'key')
+  assert.equal(await cache.load('key'), 3)
+  assert.equal(await cache.load('key'), 3)
+
+  pending[0](2)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await cache.load('key'), 3)
+  assert.equal(calls, 4)
+  pending[1](4)
+})
+
 describe('clear should cleanup dedupes and staleDedupes', async () => {
   test('should clear dedupes and staleDedupes for specific function and key', async (t) => {
     const { ok } = tspl(t, { plan: 10 })
@@ -138,9 +218,9 @@ describe('clear should cleanup dedupes and staleDedupes', async () => {
     wrapper2.dedupes.set('key1', Promise.resolve('value3'))
 
     // Add some entries to staleDedupes
-    wrapper1.staleDedupes.add('key1')
-    wrapper1.staleDedupes.add('key2')
-    wrapper2.staleDedupes.add('key1')
+    wrapper1.staleDedupes.set('key1', {})
+    wrapper1.staleDedupes.set('key2', {})
+    wrapper2.staleDedupes.set('key1', {})
 
     // Verify they are populated
     ok(wrapper1.dedupes.size === 2, 'wrapper1 dedupes should be populated')
@@ -178,9 +258,9 @@ describe('clear should cleanup dedupes and staleDedupes', async () => {
     wrapper2.dedupes.set('key3', Promise.resolve('value3'))
 
     // Add some entries to staleDedupes
-    wrapper1.staleDedupes.add('key1')
-    wrapper1.staleDedupes.add('key2')
-    wrapper2.staleDedupes.add('key3')
+    wrapper1.staleDedupes.set('key1', {})
+    wrapper1.staleDedupes.set('key2', {})
+    wrapper2.staleDedupes.set('key3', {})
 
     // Verify they are populated
     ok(wrapper1.dedupes.size === 2, 'wrapper1 dedupes should be populated')
