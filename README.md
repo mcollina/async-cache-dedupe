@@ -111,11 +111,21 @@ Define a new function to cache of the given `name`.
 The `define` method adds a `cache[name]` function that will call the `original` function if the result is not present
 in the cache. The cache key for `arg` is computed using [`safe-stable-stringify`](https://www.npmjs.com/package/safe-stable-stringify) and it is passed as the `cacheKey` argument to the original function.
 
+The default serialization follows the `JSON.stringify` data model and is intended for JSON-compatible values. Objects whose data is stored in internal slots, such as `Headers`, `Map`, `Set`, `URLSearchParams`, `Request`, `RegExp`, and `Error`, may serialize to the same value (often `{}`). Distinct arguments that serialize to the same value share a cache key and therefore the same deduped or cached result. Use the `serialize` option when the argument contains these values, and include every part of the argument that can affect the result:
+
+```js
+cache.define('getName', {
+  serialize: (headers) => headers.get('x-name')
+}, async (headers) => {
+  return headers.get('x-name').toUpperCase()
+})
+```
+
 Options:
 
 * `ttl`: a number or a function that returns a number of the maximum time a cache entry can live, default as defined in the cache; default is zero, so cache is disabled, the function will be only the deduped. The first argument of the function is the result of the original function.
 * `stale`: the time after which the value is served from the cache after the ttl has expired. This can be a number in seconds or a function that accepts the data and returns the stale value.
-* `serialize`: a function to convert the given argument into a serializable object (or string).
+* `serialize`: a synchronous function that converts the given argument into a JSON-compatible value or a string used as the cache key. It must include every part of the argument that can affect the result.
 * `onDedupe`: a function that is called every time there is defined is deduped.
 * `onError`: a function that is called every time there is a cache error.
 * `onHit`: a function that is called every time there is a hit in the cache.
